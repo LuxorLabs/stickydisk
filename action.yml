@@ -1,5 +1,5 @@
 name: Sticky disk
-description: Reuse a workspace-scoped disk cache on Tenki runners
+description: Reuse a workspace-scoped disk cache on Luxor runners
 
 inputs:
   key:
@@ -35,6 +35,8 @@ inputs:
 outputs:
   mounted:
     description: Whether storage was mounted
+  mount-state:
+    description: mounted, unmounted, or unknown. Use a separate directory when unknown.
   source:
     description: hit, miss, readonly, or fallback
   generation:

@@ -70,7 +70,7 @@ function validResponse(route, payload) {
   if (route !== "/v1/stickydisk/mount") return true;
   if (typeof payload.mounted !== "boolean" || !MOUNT_SOURCES.has(payload.source)) return false;
   if (payload.source === "fallback") return payload.mounted === false;
-  return !payload.mounted || (typeof payload.allocation_id === "string" && payload.allocation_id.length > 0);
+  return payload.mounted && typeof payload.allocation_id === "string" && payload.allocation_id.length > 0;
 }
 
 async function request(route, body, options = {}) {
@@ -176,8 +176,11 @@ function successfulResponseOutcome(route, payload, lastAttempt) {
 function failedResponseOutcome(route, response, payload, lastAttempt, ambiguousMount) {
   const classified = classifiedResponseError(payload, ambiguousMount);
   if (classified) return { type: "terminal", error: classified, ambiguousMount };
+  const mountPending = response.status === 425 && payload?.error === "sticky disk mount is pending";
   const uncertain =
-    ambiguousMount || (route === "/v1/stickydisk/mount" && (response.status === 409 || response.status >= 500));
+    ambiguousMount ||
+    (route === "/v1/stickydisk/mount" &&
+      (mountPending || response.status === 408 || response.status === 409 || response.status >= 500));
   if (response.status === 425) return { type: "assignment", response, ambiguousMount: uncertain };
   const error = responseError(response.status, uncertain);
   return retryable(response.status)

@@ -33,8 +33,10 @@ function retryInputs(environment) {
 
 function responseFields(response) {
   const source = SOURCES.has(response.source) ? response.source : "fallback";
+  const mounted = response.mounted === true && source !== "fallback";
   return {
-    mounted: response.mounted === true && source !== "fallback",
+    mounted,
+    mountState: mounted ? "mounted" : "unmounted",
     source,
     generation:
       typeof response.generation === "string" || Number.isSafeInteger(response.generation)
@@ -50,6 +52,7 @@ function responseFields(response) {
 
 function publishFields(fields, environment = process.env) {
   setOutput("mounted", fields.mounted, environment);
+  setOutput("mount-state", fields.mountState, environment);
   setOutput("source", fields.source, environment);
   setOutput("generation", fields.generation, environment);
 }
@@ -76,26 +79,15 @@ async function runMount(options = {}) {
     commit,
     fail_on_error: failOnError,
   };
+  let fields;
   try {
-    const fields = responseFields(await client(request, { ...options, retry }));
-    if (failOnError && fields.source === "fallback") throw new StickyDiskError("Sticky disk storage is unavailable");
-    publishFields(fields, environment);
-    if (fields.mounted && fields.allocationId) {
-      saveState("allocation_id", fields.allocationId, environment);
-      saveState("commit_intent", commit === "auto" && fields.publication === "pending", environment);
-    }
-    if (fields.publicationRefusal) {
-      warning(
-        `Sticky disk ${request.key} will not publish this job's changes (${fields.publicationRefusal})`,
-        options.write,
-      );
-    }
-    mountSummary(fields, environment);
-    return fields;
+    fields = responseFields(await client(request, { ...options, retry }));
   } catch (error) {
     // Mount errors run the job uncached unless fail-on-error is set, so a cache problem never fails the job.
     const unconfirmed = error instanceof StickyDiskDegradedError || error instanceof StickyDiskAmbiguousMountError;
+    const mountState = unconfirmed ? "unknown" : "unmounted";
     if (failOnError) {
+      setOutput("mount-state", mountState, environment);
       if (unconfirmed) {
         summary(
           ["### Sticky disk", "- Mount mode: degraded", "- Storage state: unknown", "- Publication: not requested"],
@@ -104,8 +96,9 @@ async function runMount(options = {}) {
       }
       throw error;
     }
-    const fields = {
+    fields = {
       mounted: false,
+      mountState,
       source: "fallback",
       generation: "",
       allocationId: "",
@@ -118,10 +111,24 @@ async function runMount(options = {}) {
       previousOutcome: "",
       publication: "not requested",
     };
-    publishFields(fields, environment);
-    mountSummary(fields, environment);
-    return fields;
   }
+  if (failOnError && fields.source === "fallback") {
+    setOutput("mount-state", fields.mountState, environment);
+    throw new StickyDiskError("Sticky disk storage is unavailable");
+  }
+  publishFields(fields, environment);
+  if (fields.mounted && fields.allocationId) {
+    saveState("allocation_id", fields.allocationId, environment);
+    saveState("commit_intent", commit === "auto" && fields.publication === "pending", environment);
+  }
+  if (fields.publicationRefusal) {
+    warning(
+      `Sticky disk ${request.key} will not publish this job's changes (${fields.publicationRefusal})`,
+      options.write,
+    );
+  }
+  mountSummary(fields, environment);
+  return fields;
 }
 
 async function runFinalize(options = {}) {

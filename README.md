@@ -1,7 +1,7 @@
 # Sticky disk action
 
-`LuxorLabs/stickydisk@v1` mounts a workspace-scoped cache path on a compatible Tenki runner.
-Your workspace must have runner sticky disks enabled by a Tenki operator.
+`LuxorLabs/stickydisk@v1` mounts a workspace-scoped cache path on a compatible Luxor runner.
+Your workspace must have runner sticky disks enabled by a Luxor operator.
 The runner supplies a session capability through its environment.
 The action does not accept storage names, pool identifiers, or other storage access details.
 
@@ -30,7 +30,10 @@ An unconfirmed mount is never finalized, so the service cannot publish it.
 
 Storage loss after attachment can cancel the owning job to prevent publication of damaged cache data.
 
-The action writes `mounted`, `source`, and `generation` outputs.
+The action writes `mounted`, `mount-state`, `source`, and `generation` outputs.
+When a mount request fails with `fail-on-error: true`, only `mount-state` is available to subsequent steps that run after failure.
+When `mount-state` is `unmounted`, the job can use the requested path for a local cache.
+When it is `unknown`, use a separate directory because a mount may still complete at the requested path.
 Its job summary includes the mount mode, generation, fallback reason, previous candidate outcome, and publication state.
 When storage cannot take a new version, the job still mounts the cache and the action warns that its changes will not be published, naming the reason.
 

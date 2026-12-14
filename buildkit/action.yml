@@ -1,5 +1,5 @@
 name: Sticky disk BuildKit
-description: Start a BuildKit builder backed by a Tenki sticky disk
+description: Start a BuildKit builder backed by a Luxor sticky disk
 
 inputs:
   key:

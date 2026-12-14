@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const fc = require("fast-check");
 const { EventEmitter } = require("node:events");
 const {
   DEFAULT_GC_KEEP_DURATION,
@@ -22,6 +23,7 @@ const {
   ASSIGNMENT_MIN_DELAY_MS,
   StickyDiskAmbiguousMountError,
   StickyDiskDegradedError,
+  StickyDiskSafeFallbackError,
   StickyDiskError,
   assignmentDelay,
   configuration,
@@ -30,8 +32,15 @@ const {
 const { runFinalize, runMount } = require("../src/stickydisk");
 const { options: guestOptions } = require("../scripts/buildkit-guest-e2e");
 
+const directories = new Set();
+test.afterEach(() => {
+  for (const directory of directories) fs.rmSync(directory, { recursive: true, force: true });
+  directories.clear();
+});
+
 function environment(extra = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "stickydisk-test-"));
+  directories.add(directory);
   return {
     INPUT_KEY: "npm-cache",
     INPUT_PATH: "/workspace/.npm",
@@ -154,9 +163,10 @@ test("retries delayed assignment responses with one stable idempotency key", asy
   assert.equal(result.generation, "g1");
 });
 
-test("a mount that grows a disk for six seconds completes on its first request", async () => {
+test("a mount that grows a disk for six seconds completes on its first request", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   let calls = 0;
-  const result = await request(
+  const pending = request(
     "/v1/stickydisk/mount",
     {},
     {
@@ -181,6 +191,8 @@ test("a mount that grows a disk for six seconds completes on its first request",
       },
     },
   );
+  t.mock.timers.tick(6_000);
+  const result = await pending;
   assert.equal(result.source, "hit");
   assert.equal(calls, 1);
 });
@@ -292,6 +304,7 @@ test("unconfirmed mounts fall back to an uncached job that never requests public
     const fields = await runMount({ environment: env, mount: mountThrough(env, { fetchImpl }) });
     assert.equal(fields.source, "fallback");
     assert.equal(fields.mounted, false);
+    assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /^mount-state=unknown$/m);
     assert.equal(fields.fallbackReason, reason);
     assert.equal(fields.publication, "not requested");
     assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /source=fallback/);
@@ -310,7 +323,8 @@ test("strict mode fails unconfirmed mounts without publishing fallback outputs",
   for (const { error, fetchImpl } of cases) {
     const env = environment({ "INPUT_FAIL-ON-ERROR": "true" });
     await assert.rejects(runMount({ environment: env, mount: mountThrough(env, { fetchImpl }) }), error);
-    assert.equal(fs.existsSync(env.GITHUB_OUTPUT), false);
+    assert.equal(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), "mount-state=unknown\n");
+    assert.equal(fs.existsSync(env.GITHUB_STATE), false);
     assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"), /Storage state: unknown/);
   }
 });
@@ -482,6 +496,7 @@ test("invalid successful mount contracts remain ambiguous", async () => {
     { mounted: true, source: "unknown", allocation_id: "allocation-1" },
     { mounted: true, source: "fallback", allocation_id: "allocation-1" },
     { mounted: true, source: "hit" },
+    { mounted: false, source: "hit" },
   ];
   for (const payload of invalidResponses) {
     await assert.rejects(
@@ -574,9 +589,32 @@ test("a timed-out mount waits for confirmed cleanup before using local storage",
   });
   assert.equal(fields.source, "fallback");
   assert.equal(fields.mounted, false);
+  assert.equal(fields.mountState, "unmounted");
   assert.ok(calls > 3);
   assert.ok(clock > 95_000);
   assert.ok(clock < MOUNT_RECOVERY_RETRY_BUDGET_MS + 5_000);
+});
+
+test("a pending attachment stays unknown when its recovery budget expires", async () => {
+  let clock = 0;
+  const fields = await runMount({
+    environment: environment(),
+    now: () => clock,
+    random: () => 0,
+    sleep: async (delay) => {
+      clock += delay;
+    },
+    fetchImpl: async () =>
+      Response.json(
+        { code: "request_failed", error: "sticky disk mount is pending" },
+        {
+          status: 425,
+          headers: { "retry-after": "5" },
+        },
+      ),
+  });
+  assert.equal(fields.mountState, "unknown");
+  assert.equal(clock, MOUNT_RECOVERY_RETRY_BUDGET_MS);
 });
 
 test("explicit pre-attachment allocation failures still fall back", async () => {
@@ -599,6 +637,7 @@ test("explicit pre-attachment allocation failures still fall back", async () => 
   });
   assert.equal(fields.source, "fallback");
   assert.equal(fields.fallbackReason, "storage unavailable");
+  assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /^mount-state=unmounted$/m);
   assert.equal(calls, 1);
 });
 
@@ -614,7 +653,7 @@ test("a publisher auto mount saves publication intent", async () => {
   });
   assert.equal(fields.source, "miss");
   assert.equal(mountRequest.path, "/workspace/.npm");
-  assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /mounted=true/);
+  assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /^mount-state=mounted$/m);
   assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=allocation-1\ncommit_intent=true\n");
 });
 
@@ -706,13 +745,16 @@ test("strict mount failures fail the action", async () => {
 });
 
 test("strict mode rejects a server fallback and resolves tilde paths", async () => {
+  const env = environment({ "INPUT_FAIL-ON-ERROR": "true", INPUT_PATH: "~/.npm" });
   await assert.rejects(
     runMount({
-      environment: environment({ "INPUT_FAIL-ON-ERROR": "true", INPUT_PATH: "~/.npm" }),
+      environment: env,
       mount: async () => ({ mounted: false, source: "fallback" }),
     }),
     /unavailable/,
   );
+  assert.equal(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), "mount-state=unmounted\n");
+  assert.equal(fs.existsSync(env.GITHUB_STATE), false);
 });
 
 test("fallback responses never claim a mount or save an allocation", async () => {
@@ -1147,4 +1189,93 @@ test("a disabled key is an explicit safe fallback", async () => {
   assert.equal(fields.source, "fallback");
   assert.equal(fields.mounted, false);
   assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /source=fallback/);
+});
+
+test("mount retries preserve ambiguity, elapsed backoff and request identity", async () => {
+  const env = environment();
+  const event = fc.constantFrom(408, 409, 429, 503, "disconnect", "invalid", "pending", "assignment");
+  await fc.assert(
+    fc.asyncProperty(fc.array(event, { maxLength: 15 }), fc.integer({ min: 0, max: 10 }), async (events, retries) => {
+      let ambiguous = false;
+      let attempts = 0;
+      let expectedDelay = 0;
+      let clock = 0;
+      const keys = [];
+      const queue = [...events];
+      const pending = request(
+        "/v1/stickydisk/mount",
+        {},
+        {
+          environment: env,
+          retry: { retries },
+          now: () => clock,
+          random: () => 0,
+          sleep: async (ms) => {
+            clock += ms;
+          },
+          fetchImpl: async (_, { headers }) => {
+            keys.push(headers["Idempotency-Key"]);
+            const next = queue.shift();
+            if (next === undefined) return Response.json({ code: "allocation_disabled" }, { status: 403 });
+            ambiguous ||= next !== 429 && next !== "assignment";
+            if (next === "pending" || next === "assignment") {
+              expectedDelay += ASSIGNMENT_MIN_DELAY_MS;
+              return Response.json(
+                { error: next === "pending" ? "sticky disk mount is pending" : "waiting" },
+                { status: 425 },
+              );
+            }
+            if (attempts < retries) {
+              expectedDelay += Math.min(DEFAULT_RETRY_POLICY.maxDelayMs, DEFAULT_RETRY_POLICY.delayMs * 2 ** attempts);
+            }
+            attempts++;
+            if (next === "disconnect") throw new Error("disconnected");
+            if (next === "invalid") return Response.json({});
+            return new Response("", { status: next });
+          },
+        },
+      );
+      await assert.rejects(pending, (error) => {
+        if (ambiguous) assert.ok(error instanceof StickyDiskAmbiguousMountError);
+        else if (attempts <= retries) assert.ok(error instanceof StickyDiskSafeFallbackError);
+        else assert.ok(error instanceof StickyDiskError);
+        return true;
+      });
+      assert.equal(attempts, Math.min(retries + 1, events.filter((e) => e !== "pending" && e !== "assignment").length));
+      assert.equal(clock, expectedDelay);
+      assert.match(keys[0], /^[a-f0-9]{64}$/);
+      assert.equal(new Set(keys).size, 1);
+    }),
+  );
+});
+
+test("pending assignments consume only their applicable time budget", async () => {
+  const env = environment();
+  await fc.assert(
+    fc.asyncProperty(fc.boolean(), fc.integer({ min: 1, max: 12 }), async (ambiguous, seconds) => {
+      let clock = 0;
+      const budget = ambiguous ? MOUNT_RECOVERY_RETRY_BUDGET_MS : ASSIGNMENT_RETRY_BUDGET_MS;
+      const step = Math.min(seconds * 1000, ASSIGNMENT_MAX_DELAY_MS);
+      const pending = request(
+        "/v1/stickydisk/mount",
+        {},
+        {
+          environment: env,
+          now: () => clock,
+          random: () => 0,
+          sleep: async (ms) => {
+            clock += ms;
+            if (clock > budget) throw new Error("assignment exceeded its deadline");
+          },
+          fetchImpl: async () =>
+            Response.json(
+              { error: ambiguous ? "sticky disk mount is pending" : "waiting" },
+              { status: 425, headers: { "retry-after": String(seconds) } },
+            ),
+        },
+      );
+      await assert.rejects(pending, ambiguous ? StickyDiskAmbiguousMountError : StickyDiskSafeFallbackError);
+      assert.equal(clock, Math.floor(budget / step) * step);
+    }),
+  );
 });

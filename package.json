@@ -1,8 +1,8 @@
 {
   "name": "@luxorlabs/stickydisk",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "private": true,
-  "description": "GitHub Actions cache disks for Tenki runners",
+  "description": "GitHub Actions cache disks for Luxor runners",
   "scripts": {
     "test": "node --test test/*.test.js",
     "smoke:buildkit": "node scripts/buildkit-lifecycle-smoke.js",
@@ -10,5 +10,8 @@
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
   }
 }
