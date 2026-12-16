@@ -79,6 +79,8 @@ async function runMount(options = {}) {
     commit,
     fail_on_error: failOnError,
   };
+  // Sent only when set, because older cache services reject unknown fields.
+  if (options.writableCopy) request.writable_copy = true;
   let fields;
   try {
     fields = responseFields(await client(request, { ...options, retry }));

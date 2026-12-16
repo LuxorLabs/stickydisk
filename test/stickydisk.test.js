@@ -12,6 +12,7 @@ const {
   renderBuildkitConfig,
   run,
   runBuildkitFinalize,
+  runBuildkitMount,
   startBuilder,
   stopBuilder,
 } = require("../src/buildkit");
@@ -652,7 +653,7 @@ test("a publisher auto mount saves publication intent", async () => {
     },
   });
   assert.equal(fields.source, "miss");
-  assert.equal(mountRequest.path, "/workspace/.npm");
+  assert.deepEqual(mountRequest, { key: "npm-cache", path: "/workspace/.npm", commit: "auto", fail_on_error: false });
   assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /^mount-state=mounted$/m);
   assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=allocation-1\ncommit_intent=true\n");
 });
@@ -1043,6 +1044,20 @@ function buildkitStartExecute(calls) {
   };
 }
 
+test("a BuildKit mount asks for a writable copy", async () => {
+  let mountRequest;
+  await runBuildkitMount({
+    environment: environment({ INPUT_BUILDER_NAME: "cache" }),
+    mount: async (requestBody) => {
+      mountRequest = requestBody;
+      return { mounted: true, source: "hit", allocation_id: "allocation-1", publication: "not_requested" };
+    },
+    execute: buildkitStartExecute([]),
+    statfs: () => ({ blocks: 1000n, bsize: 4096n }),
+  });
+  assert.equal(mountRequest.writable_copy, true);
+});
+
 test("BuildKit config renders a time and size policy with optional parallelism", () => {
   assert.equal(
     renderBuildkitConfig({ keepDuration: "48h", keepBytes: 1024, maxParallelism: 2 }),
@@ -1134,7 +1149,6 @@ test("the BuildKit daemon mounts a config sized to the sticky disk by default", 
     "tcp://0.0.0.0:1234",
     "--config",
     "/etc/buildkit/buildkitd.toml",
-    "--oci-worker-snapshotter=native",
   ]);
   assert.ok(
     fs

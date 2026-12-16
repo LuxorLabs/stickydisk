@@ -49,7 +49,7 @@ outputs:
   mounted:
     description: Whether storage was mounted
   source:
-    description: hit, miss, readonly, or fallback
+    description: hit, miss, or fallback
   generation:
     description: Immutable cache generation when available
   name:

@@ -31,7 +31,8 @@ function run(command, args, options = {}) {
 }
 
 function docker(args, buildxConfig) {
-  return run("sudo", ["-n", "env", ...(buildxConfig ? [`BUILDX_CONFIG=${buildxConfig}`] : []), "docker", ...args]);
+  const environment = buildxConfig ? { ...process.env, BUILDX_CONFIG: buildxConfig } : process.env;
+  return run(path.join(dockerWrapperDirectory, "docker"), args, { env: environment });
 }
 
 function cleanup() {
@@ -107,8 +108,6 @@ async function exerciseBuilder(name, requireMarker) {
   const container = state.STATE_buildkit_container;
   assert.match(container, new RegExp(`^${name}-daemon-[a-f0-9]+$`));
   createdContainers.push(container);
-  const command = docker(["inspect", container, "--format", "{{json .Config.Cmd}}"]).trim();
-  assert.match(command, /--oci-worker-snapshotter=native/);
   if (requireMarker) docker(["exec", container, "test", "-f", "/var/lib/buildkit/stickydisk-smoke-marker"]);
   else docker(["exec", container, "touch", "/var/lib/buildkit/stickydisk-smoke-marker"]);
   const contextDirectory = path.join(temporaryRoot, "context");
@@ -175,9 +174,19 @@ async function main() {
   fs.writeFileSync(path.join(temporaryRoot, "context", "Dockerfile"), "FROM scratch\nCOPY value /value\n");
   fs.writeFileSync(path.join(temporaryRoot, "context", "value"), "sticky disk build cache\n");
   fs.mkdirSync(dockerWrapperDirectory);
-  fs.writeFileSync(path.join(dockerWrapperDirectory, "docker"), '#!/bin/sh\nexec sudo -n docker "$@"\n', {
-    mode: 0o755,
-  });
+  // The action and this script share one wrapper: sudo keeps the builder's buildx config, and its files stay ours.
+  fs.writeFileSync(
+    path.join(dockerWrapperDirectory, "docker"),
+    [
+      "#!/bin/sh",
+      'sudo -n env ${BUILDX_CONFIG:+"BUILDX_CONFIG=$BUILDX_CONFIG"} docker "$@"',
+      "status=$?",
+      'if [ -d "$BUILDX_CONFIG" ]; then sudo -n chown -R "$(id -u):$(id -g)" "$BUILDX_CONFIG"; fi',
+      'exit "$status"',
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
   run("openssl", [
     "req",
     "-x509",
@@ -208,6 +217,7 @@ async function main() {
         if (request.url === "/v1/stickydisk/mount") {
           const mounted = JSON.parse(body);
           assert.equal(mounted.path, statePath);
+          assert.equal(mounted.writable_copy, true);
           response.end(
             JSON.stringify({
               mounted: true,

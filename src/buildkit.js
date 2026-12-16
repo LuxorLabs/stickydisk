@@ -186,7 +186,6 @@ async function startBuilder(options = {}) {
         "tcp://0.0.0.0:1234",
         "--config",
         CONFIG_MOUNT,
-        "--oci-worker-snapshotter=native",
       ],
       { ...builderOptions, operation: "BuildKit daemon start" },
     );
@@ -221,7 +220,6 @@ async function startBuilder(options = {}) {
     [
       "### Sticky disk BuildKit",
       `- Builder: ${name}`,
-      "- Snapshotter: native",
       `- GC keep duration: ${config.settings.keepDuration}`,
       `- GC keep bytes: ${config.settings.keepBytes ?? "BuildKit default"}`,
       `- Max parallelism: ${config.settings.maxParallelism ?? "BuildKit default"}`,
@@ -258,7 +256,8 @@ async function stopBuilder(options = {}) {
 
 async function runBuildkitMount(options = {}) {
   const environment = options.environment || process.env;
-  const fields = await runMount(options);
+  // BuildKit's overlayfs snapshotter cannot run on the read-only view given to a job that cannot publish.
+  const fields = await runMount({ ...options, writableCopy: true });
   await startBuilder(options);
   return fields;
 }
