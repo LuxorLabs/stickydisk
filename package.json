@@ -1,8 +1,9 @@
 {
   "name": "@luxorlabs/stickydisk",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "private": true,
   "description": "GitHub Actions cache disks for Luxor runners",
+  "license": "MIT",
   "scripts": {
     "test": "node --test test/*.test.js",
     "smoke:buildkit": "node scripts/buildkit-lifecycle-smoke.js",
