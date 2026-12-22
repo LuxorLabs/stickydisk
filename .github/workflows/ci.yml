@@ -12,4 +12,5 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24.22.3
+      - run: npm ci --ignore-scripts
       - run: node --test test/*.test.js
