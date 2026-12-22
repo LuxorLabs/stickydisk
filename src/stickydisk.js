@@ -1,3 +1,4 @@
+const fs = require("node:fs");
 const {
   commitInput,
   booleanInput,
@@ -8,19 +9,28 @@ const {
   resolveTarget,
   saveState,
   setOutput,
+  sizeInput,
   summary,
   warning,
 } = require("./action");
 const {
+  SIZE_ERRORS,
   StickyDiskAmbiguousMountError,
   StickyDiskDegradedError,
   StickyDiskError,
+  StickyDiskSafeFallbackError,
   finalize,
   mount,
   stickyDiskTokens,
 } = require("./client");
 
 const SOURCES = new Set(["hit", "miss", "readonly", "fallback"]);
+const WRITE_MODES = new Map([
+  ["publisher", ["Publisher", "Sticky disk, eligible for publication after a successful job"]],
+  ["overlay", ["Private overlay", "Runner-local disk, discarded after this job"]],
+  ["writable_copy", ["Private writable copy", "Temporary sticky disk, discarded after this job"]],
+  ["local", ["Local", "Runner-local disk, discarded after this job"]],
+]);
 
 function retryInputs(environment) {
   return {
@@ -38,6 +48,11 @@ function responseFields(response) {
     mounted,
     mountState: mounted ? "mounted" : "unmounted",
     source,
+    writeMode: mounted ? response.write_mode : "local",
+    branchProtected: response.branch_protected === true,
+    provisionedSizeBytes: response.provisioned_size_bytes,
+    workspaceCapacityBytes: response.workspace_capacity_bytes,
+    hostMaxDiskBytes: response.host_max_disk_bytes,
     generation:
       typeof response.generation === "string" || Number.isSafeInteger(response.generation)
         ? String(response.generation)
@@ -57,12 +72,71 @@ function publishFields(fields, environment = process.env) {
   setOutput("generation", fields.generation, environment);
 }
 
-function mountSummary(fields, environment = process.env) {
-  const lines = ["### Sticky disk", `- Mount mode: ${fields.source}`, `- Generation: ${fields.generation || "none"}`];
+function formatBytes(bytes) {
+  if (bytes % 2 ** 30 === 0 && bytes > 0) return `${bytes / 2 ** 30} GiB`;
+  return `${Math.floor(bytes / 2 ** 20)} MiB`;
+}
+
+function addCapacity(lines, label, bytes) {
+  if (Number.isSafeInteger(bytes) && bytes > 0) lines.push(`- ${label}: ${formatBytes(bytes)}`);
+}
+
+function writeSummary(lines, fields, request, statfs) {
+  const mode = WRITE_MODES.get(fields.writeMode);
+  if (fields.mountState === "unknown") {
+    lines.push("- Storage state: unknown", "- Writes: Use a separate directory because the mount may still complete.");
+  } else if (mode) {
+    lines.push(`- Mount mode: ${mode[0]}`, `- Writes: ${mode[1]}`);
+  } else {
+    lines.push(`- Mount mode: ${fields.source}`);
+  }
+  if (!fields.mounted) return;
+  const label = fields.writeMode === "overlay" ? "Read-only base capacity" : "Provisioned capacity";
+  addCapacity(lines, label, fields.provisionedSizeBytes);
+  try {
+    const stats = statfs(request.path);
+    const available = Number(stats.bavail) * Number(stats.bsize);
+    if (Number.isSafeInteger(available) && available >= 0) {
+      lines.push(`- Space available for writes: ${formatBytes(available)}`);
+    }
+  } catch {
+    // A failed filesystem probe must leave the confirmed mount usable.
+  }
+}
+
+function mountSummary(fields, environment = process.env, request = {}, statfs = fs.statfsSync) {
+  const lines = ["### Sticky disk"];
+  if (request.key) {
+    const key = request.key.replace(/[\r\n]/g, " ");
+    // Keep user-supplied Markdown inside the code span even when a key contains backticks.
+    const fence = "`".repeat(1 + (key.match(/`/g) || []).length);
+    lines.push(`- Key: ${fence} ${key} ${fence}`);
+  }
+  lines.push(`- Cache source: ${fields.source}`);
+  if (request.size_bytes) lines.push(`- Requested capacity: ${formatBytes(request.size_bytes)}`);
+  writeSummary(lines, fields, request, statfs);
+  lines.push(`- Generation: ${fields.generation || "none"}`);
   if (fields.fallbackReason) lines.push(`- Fallback reason: ${fields.fallbackReason}`);
   if (fields.previousOutcome) lines.push(`- Previous candidate: ${fields.previousOutcome}`);
   const refusal = fields.publicationRefusal ? ` (${fields.publicationRefusal})` : "";
-  lines.push(`- Publication: ${fields.publication}${refusal}`);
+  const publication = fields.branchProtected ? "Disabled by Branch Protection" : fields.publication;
+  lines.push(`- Publication: ${publication}${refusal}`);
+  const reason = fields.publicationRefusal || fields.fallbackReason;
+  if (reason === "namespace_capacity") {
+    addCapacity(lines, "Workspace sticky disk capacity", fields.workspaceCapacityBytes);
+  }
+  if (reason === "host_limit") addCapacity(lines, "Runner disk limit", fields.hostMaxDiskBytes);
+  if (
+    reason === "namespace_capacity" &&
+    fields.workspaceCapacityBytes > 0 &&
+    request.size_bytes > fields.workspaceCapacityBytes
+  ) {
+    lines.push(
+      "- The requested disk exceeds the entire workspace budget. Request a smaller size or contact support to raise the limit.",
+    );
+  } else if (SIZE_ERRORS.has(reason)) {
+    lines.push(`- ${SIZE_ERRORS.get(reason)}`);
+  }
   summary(lines, environment);
 }
 
@@ -81,27 +155,22 @@ async function runMount(options = {}) {
   };
   // Sent only when set, because older cache services reject unknown fields.
   if (options.writableCopy) request.writable_copy = true;
+  const size = sizeInput(environment);
+  if (size !== undefined) request.size_bytes = size;
   let fields;
+  let mountError;
   try {
     fields = responseFields(await client(request, { ...options, retry }));
   } catch (error) {
-    // Mount errors run the job uncached unless fail-on-error is set, so a cache problem never fails the job.
     const unconfirmed = error instanceof StickyDiskDegradedError || error instanceof StickyDiskAmbiguousMountError;
     const mountState = unconfirmed ? "unknown" : "unmounted";
-    if (failOnError) {
-      setOutput("mount-state", mountState, environment);
-      if (unconfirmed) {
-        summary(
-          ["### Sticky disk", "- Mount mode: degraded", "- Storage state: unknown", "- Publication: not requested"],
-          environment,
-        );
-      }
-      throw error;
-    }
+    mountError = error;
+    const sizeCode = error instanceof StickyDiskSafeFallbackError && SIZE_ERRORS.has(error.code) ? error.code : "";
     fields = {
       mounted: false,
       mountState,
       source: "fallback",
+      writeMode: unconfirmed ? undefined : "local",
       generation: "",
       allocationId: "",
       fallbackReason:
@@ -109,14 +178,16 @@ async function runMount(options = {}) {
           ? "storage degraded"
           : error instanceof StickyDiskAmbiguousMountError
             ? "mount outcome unknown"
-            : "storage unavailable",
+            : sizeCode || "storage unavailable",
       previousOutcome: "",
       publication: "not requested",
     };
   }
-  if (failOnError && fields.source === "fallback") {
+  if (fields.source === "fallback" && (failOnError || fields.fallbackReason === "invalid_size")) {
     setOutput("mount-state", fields.mountState, environment);
-    throw new StickyDiskError("Sticky disk storage is unavailable");
+    mountSummary(fields, environment, request, options.statfs);
+    if (mountError) throw mountError;
+    throw new StickyDiskError(SIZE_ERRORS.get(fields.fallbackReason) || "Sticky disk storage is unavailable");
   }
   publishFields(fields, environment);
   if (fields.mounted && fields.allocationId) {
@@ -124,12 +195,13 @@ async function runMount(options = {}) {
     saveState("commit_intent", commit === "auto" && fields.publication === "pending", environment);
   }
   if (fields.publicationRefusal) {
+    const sizing = size ? " The requested capacity is not guaranteed." : "";
     warning(
-      `Sticky disk ${request.key} will not publish this job's changes (${fields.publicationRefusal})`,
+      `Sticky disk ${request.key} will not publish this job's changes (${fields.publicationRefusal})${sizing}`,
       options.write,
     );
   }
-  mountSummary(fields, environment);
+  mountSummary(fields, environment, request, options.statfs);
   return fields;
 }
 

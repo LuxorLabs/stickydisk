@@ -31,6 +31,7 @@ const {
   request,
 } = require("../src/client");
 const { runFinalize, runMount } = require("../src/stickydisk");
+const { sizeInput } = require("../src/action");
 const { options: guestOptions } = require("../scripts/buildkit-guest-e2e");
 
 const directories = new Set();
@@ -308,6 +309,9 @@ test("unconfirmed mounts fall back to an uncached job that never requests public
     assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /^mount-state=unknown$/m);
     assert.equal(fields.fallbackReason, reason);
     assert.equal(fields.publication, "not requested");
+    const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+    assert.match(summary, /Use a separate directory/);
+    assert.doesNotMatch(summary, /Runner-local disk/);
     assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /source=fallback/);
     assert.equal(fs.existsSync(env.GITHUB_STATE), false);
   }
@@ -438,6 +442,158 @@ test("invalid retry inputs fail the step even without fail-on-error", async () =
       runMount({ environment: environment(inputs), mount: async () => ({ mounted: false, source: "miss" }) }),
       message,
     );
+  }
+});
+
+test("size accepts positive whole MiB or GiB and preserves an omitted workspace default", () => {
+  for (const [value, expected] of [
+    [undefined, undefined],
+    ["", undefined],
+    ["   ", undefined],
+    ["512MiB", 536870912],
+    [" 32GiB ", 34359738368],
+    ["1MiB", 1048576],
+    ["8388607GiB", 8388607 * 2 ** 30],
+  ]) {
+    assert.equal(sizeInput({ INPUT_SIZE: value }), expected);
+  }
+  fc.assert(
+    fc.property(fc.integer({ min: 1, max: 8388607 }), (gib) => {
+      assert.equal(sizeInput({ INPUT_SIZE: `${gib}GiB` }), gib * 1073741824);
+      assert.equal(sizeInput({ INPUT_SIZE: `${gib * 1024}MiB` }), gib * 1073741824);
+    }),
+  );
+});
+
+test("invalid sizes fail before contacting storage even when fallback is allowed", async () => {
+  for (const size of [
+    "-1GiB",
+    "0MiB",
+    "1.5GiB",
+    "1e3MiB",
+    "42",
+    "32GB",
+    "32 GiB",
+    "MiB",
+    "8388608GiB",
+    "9".repeat(500) + "MiB",
+  ]) {
+    const env = environment({ INPUT_SIZE: size });
+    let contacted = false;
+    await assert.rejects(
+      runMount({
+        environment: env,
+        mount: async () => {
+          contacted = true;
+        },
+      }),
+      /Input size must be a positive whole number in MiB or GiB/,
+    );
+    assert.equal(contacted, false);
+    assert.equal(fs.existsSync(env.GITHUB_STATE), false);
+  }
+});
+
+test("a sized publisher retries the same request and reports provisioned capacity and usable space", async () => {
+  const env = environment({ INPUT_SIZE: "32GiB", INPUT_PATH: "target", INPUT_KEY: "rust-target-v1" });
+  const attempts = [];
+  const paths = [];
+  await runMount({
+    environment: env,
+    sleep: async () => {},
+    fetchImpl: async (_, { body, headers }) => {
+      attempts.push({ body: JSON.parse(body), id: headers["Idempotency-Key"] });
+      if (attempts.length === 1) throw new Error("disconnected");
+      return Response.json({
+        source: "hit",
+        mounted: true,
+        generation: 12,
+        allocation_id: "a1",
+        write_mode: "publisher",
+        provisioned_size_bytes: 32 * 2 ** 30,
+        publication: "pending",
+      });
+    },
+    statfs: (target) => {
+      paths.push(target);
+      return { bavail: 974n * 256n, bsize: 4096n };
+    },
+  });
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.deepEqual(attempts[0].body, {
+    key: "rust-target-v1",
+    path: "/work/repository/target",
+    commit: "auto",
+    fail_on_error: false,
+    size_bytes: 34359738368,
+  });
+  assert.deepEqual(paths, ["/work/repository/target"]);
+  assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=a1\ncommit_intent=true\n");
+  assert.equal(
+    fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"),
+    [
+      "### Sticky disk",
+      "- Key: ` rust-target-v1 `",
+      "- Cache source: hit",
+      "- Requested capacity: 32 GiB",
+      "- Mount mode: Publisher",
+      "- Writes: Sticky disk, eligible for publication after a successful job",
+      "- Provisioned capacity: 32 GiB",
+      "- Space available for writes: 974 MiB",
+      "- Generation: 12",
+      "- Publication: pending",
+      "",
+    ].join("\n"),
+  );
+});
+
+test("a server size refusal gives a safe explanation and honors strict mode", async () => {
+  for (const [code, explanation] of [
+    ["host_limit", /This runner cannot fit/],
+    ["namespace_capacity", /workspace lacks sticky disk capacity/],
+    ["invalid_size", /service rejected the disk size/],
+  ]) {
+    for (const strict of [true, false]) {
+      const env = environment({ INPUT_SIZE: "32GiB", "INPUT_FAIL-ON-ERROR": String(strict) });
+      let calls = 0;
+      const result = runMount({
+        environment: env,
+        fetchImpl: async () => {
+          calls++;
+          return Response.json({ code, error: "internal diagnostics" }, { status: 422 });
+        },
+      });
+      if (strict || code === "invalid_size") {
+        await assert.rejects(result, explanation);
+        assert.equal(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), "mount-state=unmounted\n");
+      } else {
+        assert.equal((await result).fallbackReason, code);
+      }
+      assert.equal(calls, 1);
+      const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+      assert.match(summary, explanation);
+      assert.match(summary, /Requested capacity: 32 GiB/);
+      assert.doesNotMatch(summary, /internal diagnostics|Provisioned capacity/);
+      assert.equal(fs.existsSync(env.GITHUB_STATE), false);
+    }
+  }
+});
+
+test("a size refusal cannot prove an earlier ambiguous mount is safe", async () => {
+  for (const code of ["host_limit", "namespace_capacity", "invalid_size"]) {
+    let calls = 0;
+    const env = environment({ INPUT_SIZE: "32GiB" });
+    const fields = await runMount({
+      environment: env,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        if (++calls === 1) throw new Error("disconnected");
+        return Response.json({ code }, { status: 422 });
+      },
+    });
+    assert.equal(fields.mountState, "unknown");
+    assert.doesNotMatch(fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"), /Runner-local disk/);
   }
 });
 
@@ -655,7 +811,67 @@ test("a publisher auto mount saves publication intent", async () => {
   assert.equal(fields.source, "miss");
   assert.deepEqual(mountRequest, { key: "npm-cache", path: "/workspace/.npm", commit: "auto", fail_on_error: false });
   assert.match(fs.readFileSync(env.GITHUB_OUTPUT, "utf8"), /^mount-state=mounted$/m);
+  const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+  assert.match(summary, /Mount mode: miss/);
+  assert.doesNotMatch(summary, /capacity:|undefined|NaN/);
   assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=allocation-1\ncommit_intent=true\n");
+});
+
+test("the summary identifies the actual write location independently of the requested disk size", async () => {
+  for (const [response, mode, writes, capacity] of [
+    [
+      { source: "readonly", write_mode: "overlay", provisioned_size_bytes: 2 ** 30 },
+      "Private overlay",
+      "Runner-local disk",
+      "Read-only base capacity: 1 GiB",
+    ],
+    [{ source: "readonly", write_mode: "overlay" }, "Private overlay", "Runner-local disk"],
+    [{ source: "miss", write_mode: "local" }, "Local", "Runner-local disk"],
+    [
+      { source: "hit", write_mode: "writable_copy", provisioned_size_bytes: 512 * 2 ** 20 },
+      "Private writable copy",
+      "Temporary sticky disk",
+      "Provisioned capacity: 512 MiB",
+    ],
+  ]) {
+    const env = environment({ INPUT_SIZE: "512MiB" });
+    await runMount({
+      environment: env,
+      mount: async () => ({ mounted: true, allocation_id: "a1", publication: "not_requested", ...response }),
+      statfs: () => {
+        throw new Error("no filesystem statistics");
+      },
+    });
+    const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+    assert.ok(summary.includes(`Mount mode: ${mode}`));
+    assert.ok(summary.includes(`Writes: ${writes}, discarded after this job`));
+    assert.match(summary, /Requested capacity: 512 MiB/);
+    if (capacity) assert.ok(summary.includes(capacity));
+    else assert.doesNotMatch(summary, /Provisioned capacity|Read-only base capacity/);
+    assert.doesNotMatch(summary, /Space available for writes/);
+    assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=a1\ncommit_intent=false\n");
+  }
+});
+
+test("the workspace default still reports the provisioned disk and zero available space", async () => {
+  const env = environment({ INPUT_KEY: "rust-`target`" });
+  await runMount({
+    environment: env,
+    mount: async () => ({
+      mounted: true,
+      source: "miss",
+      allocation_id: "a1",
+      write_mode: "publisher",
+      provisioned_size_bytes: 2 ** 30,
+      publication: "pending",
+    }),
+    statfs: () => ({ bavail: 0, bsize: 4096 }),
+  });
+  const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+  assert.match(summary, /Key: ``` rust-`target` ```/);
+  assert.match(summary, /Provisioned capacity: 1 GiB/);
+  assert.match(summary, /Space available for writes: 0 MiB/);
+  assert.doesNotMatch(summary, /Requested capacity/);
 });
 
 test("a publisher the quota refuses mounts its cache and warns that it will not publish", async () => {
@@ -679,7 +895,53 @@ test("a publisher the quota refuses mounts its cache and warns that it will not 
     "::warning::Sticky disk npm-cache will not publish this job's changes (storage_limit)\n",
   ]);
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"), /- Publication: refused \(storage_limit\)/);
+  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"), /workspace storage limit/);
   assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=allocation-1\ncommit_intent=false\n");
+});
+
+test("a size that exceeds the workspace limit explains the refusal while preserving the restored cache", async () => {
+  const env = environment({ INPUT_SIZE: "32GiB", "INPUT_FAIL-ON-ERROR": "true" });
+  const lines = [];
+  await runMount({
+    environment: env,
+    write: (line) => lines.push(line),
+    mount: async () => ({
+      mounted: true,
+      source: "readonly",
+      write_mode: "overlay",
+      generation: 7,
+      allocation_id: "a1",
+      provisioned_size_bytes: 2 ** 30,
+      workspace_capacity_bytes: 8 * 2 ** 30,
+      publication: "refused",
+      publication_refusal: "namespace_capacity",
+    }),
+  });
+  assert.match(lines.join(""), /will not publish.*requested capacity is not guaranteed/);
+  const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+  assert.match(summary, /Read-only base capacity: 1 GiB/);
+  assert.match(summary, /Workspace sticky disk capacity: 8 GiB/);
+  assert.match(summary, /requested disk exceeds the entire workspace budget/);
+  assert.equal(fs.readFileSync(env.GITHUB_STATE, "utf8"), "allocation_id=a1\ncommit_intent=false\n");
+});
+
+test("a confirmed host fallback reports the runner ceiling and omits writable capacity", async () => {
+  const env = environment({ INPUT_SIZE: "32GiB" });
+  await runMount({
+    environment: env,
+    mount: async () => ({
+      mounted: false,
+      source: "fallback",
+      publication: "not_requested",
+      fallback_reason: "host_limit",
+      host_max_disk_bytes: 16 * 2 ** 30,
+    }),
+  });
+  const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8");
+  assert.match(summary, /Runner disk limit: 16 GiB/);
+  assert.match(summary, /This runner cannot fit/);
+  assert.match(summary, /Writes: Runner-local disk/);
+  assert.doesNotMatch(summary, /Provisioned capacity/);
 });
 
 test("Branch Protection consumers finalize auto mounts without publication", async () => {
@@ -694,7 +956,8 @@ test("Branch Protection consumers finalize auto mounts without publication", asy
     },
   ]) {
     const env = environment();
-    await runMount({ environment: env, mount: async () => response });
+    await runMount({ environment: env, mount: async () => ({ ...response, branch_protected: true }) });
+    assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"), /Publication: Disabled by Branch Protection/);
     const state = fs
       .readFileSync(env.GITHUB_STATE, "utf8")
       .split("\n")
@@ -1047,7 +1310,7 @@ function buildkitStartExecute(calls) {
 test("a BuildKit mount asks for a writable copy", async () => {
   let mountRequest;
   await runBuildkitMount({
-    environment: environment({ INPUT_BUILDER_NAME: "cache" }),
+    environment: environment({ INPUT_BUILDER_NAME: "cache", INPUT_SIZE: "512MiB" }),
     mount: async (requestBody) => {
       mountRequest = requestBody;
       return { mounted: true, source: "hit", allocation_id: "allocation-1", publication: "not_requested" };
@@ -1056,6 +1319,7 @@ test("a BuildKit mount asks for a writable copy", async () => {
     statfs: () => ({ blocks: 1000n, bsize: 4096n }),
   });
   assert.equal(mountRequest.writable_copy, true);
+  assert.equal(mountRequest.size_bytes, 536870912);
 });
 
 test("BuildKit config renders a time and size policy with optional parallelism", () => {

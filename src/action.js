@@ -38,6 +38,19 @@ function integerInput(name, environment = process.env) {
   return Number(value);
 }
 
+const SIZE_UNITS = { MiB: 2 ** 20, GiB: 2 ** 30 };
+
+function sizeInput(environment = process.env) {
+  const value = input("size", environment);
+  if (!value) return undefined;
+  const match = /^([0-9]+)(MiB|GiB)$/.exec(value);
+  const bytes = match ? Number(match[1]) * SIZE_UNITS[match[2]] : NaN;
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+    throw new Error("Input size must be a positive whole number in MiB or GiB, such as 512MiB or 32GiB");
+  }
+  return bytes;
+}
+
 function commitInput(environment = process.env) {
   const value = input("commit", environment) || "auto";
   if (value !== "auto" && value !== "never") throw new Error("Input commit must be auto or never");
@@ -107,6 +120,7 @@ module.exports = {
   saveState,
   setEnvironment,
   setOutput,
+  sizeInput,
   stateDirectory,
   summary,
   warning,

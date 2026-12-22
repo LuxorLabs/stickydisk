@@ -8,6 +8,9 @@ inputs:
   path:
     description: Empty directory to mount
     required: true
+  size:
+    description: Writable disk capacity for this key, such as 512MiB or 32GiB. Defaults to the workspace size.
+    required: false
   commit:
     description: Publish a successful job's cache candidate automatically or never
     required: false

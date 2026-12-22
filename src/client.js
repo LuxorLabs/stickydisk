@@ -12,9 +12,24 @@ const ASSIGNMENT_MAX_DELAY_MS = 5_000;
 class StickyDiskError extends Error {}
 class StickyDiskDegradedError extends StickyDiskError {}
 class StickyDiskAmbiguousMountError extends StickyDiskError {}
-class StickyDiskSafeFallbackError extends StickyDiskError {}
+class StickyDiskSafeFallbackError extends StickyDiskError {
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
 
 const EXPLICIT_FALLBACK_CODES = new Set(["allocation_disabled", "key_disabled"]);
+const SIZE_ERRORS = new Map([
+  ["invalid_size", "The service rejected the disk size. Use a positive whole number such as 512MiB or 32GiB."],
+  ["host_limit", "This runner cannot fit the writable disk. Request a smaller size or retry on another runner."],
+  ["namespace_capacity", "The workspace lacks sticky disk capacity. Request a smaller size or free up space."],
+  [
+    "storage_limit",
+    "The workspace storage limit leaves too little room for this disk. Free up space or request a smaller size.",
+  ],
+  ["storage_limit_missing", "The workspace has no storage limit configured. Contact support to enable publishing."],
+]);
 const MOUNT_SOURCES = new Set(["hit", "miss", "readonly", "fallback"]);
 
 // Reads LUXOR_STICKYDISK_<name> when non-empty, else TENKI_STICKYDISK_<name>.
@@ -190,10 +205,11 @@ function failedResponseOutcome(route, response, payload, lastAttempt, ambiguousM
 
 function classifiedResponseError(payload, ambiguousMount) {
   if (payload?.code === "storage_degraded") return new StickyDiskDegradedError("Sticky disk storage is degraded");
-  if (!EXPLICIT_FALLBACK_CODES.has(payload?.code)) return null;
+  const sizeError = SIZE_ERRORS.get(payload?.code);
+  if (!sizeError && !EXPLICIT_FALLBACK_CODES.has(payload?.code)) return null;
   return ambiguousMount
     ? new StickyDiskAmbiguousMountError("Sticky disk mount outcome is unknown")
-    : new StickyDiskSafeFallbackError("Sticky disk allocation is unavailable");
+    : new StickyDiskSafeFallbackError(sizeError || "Sticky disk allocation is unavailable", payload.code);
 }
 
 function exceptionOutcome(error, route, lastAttempt, ambiguousMount) {
@@ -273,6 +289,7 @@ module.exports = {
   MOUNT_RECOVERY_RETRY_BUDGET_MS,
   DEFAULT_RETRY_POLICY,
   EXPLICIT_FALLBACK_CODES,
+  SIZE_ERRORS,
   StickyDiskAmbiguousMountError,
   StickyDiskDegradedError,
   StickyDiskError,
