@@ -1074,47 +1074,100 @@ test("BuildKit Docker failures identify the safe lifecycle stage", async () => {
   assert.doesNotMatch(error.message, /sensitive/);
 });
 
-test("BuildKit stops before sticky disk finalization", async () => {
+// Reports a disk used to each of the given percentages in turn, then keeps reporting the last.
+function diskUsage(...percentages) {
+  let reading = 0;
+  return (target) => {
+    assert.equal(target, "/var/lib/buildkit");
+    const { inodes, space } = percentages[Math.min(reading++, percentages.length - 1)];
+    return { bsize: 4096, blocks: 1000, bfree: 1000 - space * 10, files: 1000, ffree: 1000 - inodes * 10 };
+  };
+}
+
+// Runs the post step of a job whose builder started, and returns every command in order.
+async function finalizeBuildkit({ commitIntent, pruneExitCode = 0, onStop = () => {}, write }) {
   const calls = [];
-  const execute = (_command, args) => {
+  const execute = (_command, args, options) => {
+    assert.equal(options.env.BUILDX_CONFIG, "/runner/buildx-config");
     calls.push(args.join(" "));
     const child = new EventEmitter();
     child.stdout = new EventEmitter();
     child.stderr = new EventEmitter();
+    child.kill = () => {};
     queueMicrotask(() => {
       if (args[0] === "inspect") child.stdout.emit("data", "owner-1");
       if (args[0] === "buildx" && args[1] === "inspect") child.stdout.emit("data", "tcp://127.0.0.1:43210");
-      child.emit("close", 0);
+      if (args[0] === "stop") onStop();
+      child.emit("close", args[1] === "prune" ? pruneExitCode : 0);
     });
     return child;
   };
-  const env = environment({
-    STATE_allocation_id: "allocation-1",
-    STATE_commit_intent: "true",
-    STATE_buildkit_builder: "cache",
-    STATE_buildkit_builder_created: "true",
-    STATE_buildkit_builder_endpoint: "tcp://127.0.0.1:43210",
-    STATE_buildkit_container: "cache-daemon",
-    STATE_buildkit_container_created: "true",
-    STATE_buildkit_owner: "owner-1",
-    STATE_buildkit_ready: "true",
-  });
   await runBuildkitFinalize({
-    environment: env,
+    environment: environment({
+      INPUT_PATH: "/var/lib/buildkit",
+      STATE_allocation_id: "allocation-1",
+      STATE_commit_intent: String(commitIntent),
+      STATE_buildkit_buildx_config: "/runner/buildx-config",
+      STATE_buildkit_builder: "cache",
+      STATE_buildkit_builder_created: "true",
+      STATE_buildkit_builder_endpoint: "tcp://127.0.0.1:43210",
+      STATE_buildkit_container: "cache-daemon",
+      STATE_buildkit_container_created: "true",
+      STATE_buildkit_owner: "owner-1",
+      STATE_buildkit_ready: "true",
+    }),
     execute,
-    finalize: async () => {
-      calls.push("finalize");
+    statfs: diskUsage({ inodes: 80, space: 40 }, { inodes: 50, space: 25 }),
+    write,
+    finalize: async (body) => {
+      calls.push(`finalize commit_intent=${body.commit_intent}`);
       return { publication: "pending" };
     },
   });
-  assert.deepEqual(calls, [
-    'inspect --format {{ index .Config.Labels "io.luxorlabs.stickydisk.owner" }} cache-daemon',
-    "buildx inspect cache",
-    "stop --time 20 cache-daemon",
-    "buildx rm cache",
-    "rm cache-daemon",
-    "finalize",
+  return calls;
+}
+
+const BUILDKIT_STOP_CALLS = [
+  'inspect --format {{ index .Config.Labels "io.luxorlabs.stickydisk.owner" }} cache-daemon',
+  "buildx inspect cache",
+  "stop --time 20 cache-daemon",
+  "buildx rm cache",
+  "rm cache-daemon",
+];
+
+test("BuildKit is pruned, then stops, before sticky disk finalization", async () => {
+  assert.deepEqual(await finalizeBuildkit({ commitIntent: true }), [
+    "buildx inspect --bootstrap cache",
+    "buildx prune --builder cache --force --all --filter type=source.local",
+    "buildx inspect --bootstrap cache",
+    `buildx prune --builder cache --force --all --min-free-space ${750 * 4096}`,
+    ...BUILDKIT_STOP_CALLS,
+    "finalize commit_intent=true",
   ]);
+});
+
+test("a job that does not save its BuildKit cache skips the prune", async () => {
+  assert.deepEqual(await finalizeBuildkit({ commitIntent: false }), [
+    ...BUILDKIT_STOP_CALLS,
+    "finalize commit_intent=false",
+  ]);
+});
+
+test("a daemon that takes 59 seconds to stop does not lose the cache", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = await finalizeBuildkit({ commitIntent: true, onStop: () => t.mock.timers.tick(59_000) });
+  assert.equal(calls.at(-1), "finalize commit_intent=true");
+});
+
+test("a prune that fails before saving only warns", async () => {
+  const lines = [];
+  const calls = await finalizeBuildkit({
+    commitIntent: true,
+    pruneExitCode: 1,
+    write: (line) => lines.push(line),
+  });
+  assert.equal(calls.at(-1), "finalize commit_intent=true");
+  assert.match(lines.join(""), /::warning::.*BuildKit cache prune failed \(exit code 1\)/);
 });
 
 test("a failed BuildKit cleanup finalizes without publication", async () => {
@@ -1453,6 +1506,98 @@ test("explicit BuildKit GC inputs win and invalid ones fail before the daemon st
       /Input /,
     );
     assert.deepEqual(rejected, [], "no daemon starts with an invalid GC input");
+  }
+});
+
+test("a nearly full BuildKit disk is pruned before the build", async () => {
+  const full = { inodes: 80, space: 40 };
+  const cases = [
+    { name: "inodes over 70% go down to 50%", usage: [full, { inodes: 50, space: 25 }], minFreeBlocks: [750] },
+    {
+      name: "space over 80% goes down to 70%",
+      usage: [
+        { inodes: 10, space: 90 },
+        { inodes: 10, space: 70 },
+      ],
+      minFreeBlocks: [300],
+    },
+    {
+      name: "the larger excess wins",
+      usage: [
+        { inodes: 80, space: 90 },
+        { inodes: 50, space: 56 },
+      ],
+      minFreeBlocks: [437.5],
+    },
+    {
+      name: "a prune that frees space but no inodes is repeated",
+      usage: [full, { inodes: 80, space: 20 }, { inodes: 50, space: 12 }],
+      minFreeBlocks: [750, 875],
+    },
+    {
+      name: "a disk that stays full warns after five rounds",
+      usage: [full],
+      minFreeBlocks: [750, 750, 750, 750, 750],
+      warnings: ["::warning::The BuildKit cache disk is still nearly full after 5 prunes; it may need a larger size\n"],
+    },
+    { name: "a disk at both limits is left alone", usage: [{ inodes: 70, space: 80 }], minFreeBlocks: [] },
+  ];
+  for (const { name, usage, minFreeBlocks, warnings = [] } of cases) {
+    const calls = [];
+    const lines = [];
+    await startBuilder({
+      environment: environment({
+        INPUT_BUILDER_NAME: "cache",
+        INPUT_PATH: "/var/lib/buildkit",
+        "INPUT_GC-KEEP-BYTES": "1",
+      }),
+      execute: buildkitStartExecute(calls),
+      statfs: diskUsage(...usage),
+      write: (line) => lines.push(line),
+    });
+    const afterStart = calls.slice(calls.findIndex((call) => call.startsWith("buildx create")) + 1);
+    const expected = minFreeBlocks.flatMap((blocks) => [
+      "buildx inspect --bootstrap cache",
+      `buildx prune --builder cache --force --all --min-free-space ${blocks * 4096}`,
+    ]);
+    assert.deepEqual(afterStart, expected, name);
+    assert.deepEqual(lines, warnings, name);
+  }
+});
+
+test("a prune that fails before the build, or runs for two minutes, only warns", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const { onPrune, warning } of [
+    { onPrune: (child) => child.emit("close", 1), warning: "BuildKit cache prune failed (exit code 1)" },
+    {
+      onPrune: (child) => {
+        t.mock.timers.tick(119_999);
+        assert.equal(child.killed, false);
+        t.mock.timers.tick(1);
+        assert.equal(child.killed, true);
+      },
+      warning: "BuildKit cache prune timed out",
+    },
+  ]) {
+    const lines = [];
+    const start = buildkitStartExecute([]);
+    const name = await startBuilder({
+      environment: environment({ INPUT_BUILDER_NAME: "cache", INPUT_PATH: "/var/lib/buildkit" }),
+      execute: (command, args) => {
+        if (args[1] !== "prune") return start(command, args);
+        const child = new EventEmitter();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+        };
+        setImmediate(onPrune, child);
+        return child;
+      },
+      statfs: diskUsage({ inodes: 80, space: 40 }),
+      write: (line) => lines.push(line),
+    });
+    assert.equal(name, "cache");
+    assert.deepEqual(lines, [`::warning::${warning}\n`]);
   }
 });
 

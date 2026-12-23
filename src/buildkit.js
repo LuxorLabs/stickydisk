@@ -11,11 +11,18 @@ const {
   setOutput,
   stateDirectory,
   summary,
+  warning,
 } = require("./action");
 const { runFinalize, runMount } = require("./stickydisk");
 
 const DEFAULT_GC_KEEP_DURATION = "192h";
 const DEFAULT_GC_KEEP_RATIO = 0.9;
+const PRUNE_INODES = { above: 0.7, downTo: 0.5 };
+const PRUNE_SPACE = { above: 0.8, downTo: 0.7 };
+const PRUNE_MAX_ROUNDS = 5;
+const PRUNE_TIMEOUT_MS = 120_000;
+// Covers the 20 s grace period plus a slow kill, so a daemon still busy pruning does not fail the job.
+const STOP_TIMEOUT_MS = 60_000;
 const CONFIG_MOUNT = "/etc/buildkit/buildkitd.toml";
 const HOST_CONFIG = "/etc/buildkit/buildkitd.toml";
 
@@ -143,6 +150,61 @@ async function builderOwned(name, endpoint, options) {
   return inspection.includes(endpoint);
 }
 
+async function pruneCache(name, selection, options) {
+  // Unlike a build, a prune does not wait for a daemon that is still starting.
+  await run("docker", ["buildx", "inspect", "--bootstrap", name], {
+    ...options,
+    operation: "BuildKit daemon readiness",
+  });
+  await run("docker", ["buildx", "prune", "--builder", name, "--force", "--all", ...selection], {
+    ...options,
+    commandTimeoutMs: PRUNE_TIMEOUT_MS,
+    operation: "BuildKit cache prune",
+  });
+}
+
+// The share of what is in use to free, so that usage above one limit falls to the other.
+function shareToFree(used, { above, downTo }) {
+  return used > above ? 1 - downTo / used : 0;
+}
+
+async function pruneNearlyFullDisk(name, statePath, options) {
+  const statfs = options.statfs || fs.statfsSync;
+  // BuildKit prunes by bytes only, and deleting a few large files frees almost no inodes. Measure again and repeat.
+  for (let round = 0; ; round++) {
+    const stats = statfs(statePath);
+    const inodesUsed = 1 - Number(stats.ffree) / Number(stats.files);
+    const spaceUsed = 1 - Number(stats.bfree) / Number(stats.blocks);
+    const share = Math.max(shareToFree(inodesUsed, PRUNE_INODES), shareToFree(spaceUsed, PRUNE_SPACE));
+    if (!share) return;
+    if (round === PRUNE_MAX_ROUNDS) {
+      throw new Error(
+        `The BuildKit cache disk is still nearly full after ${PRUNE_MAX_ROUNDS} prunes; it may need a larger size`,
+      );
+    }
+    const percent = (used) => `${Math.round(used * 100)}%`;
+    console.log(
+      `Pruning the BuildKit cache: ${percent(inodesUsed)} of inodes and ${percent(spaceUsed)} of space in use`,
+    );
+    const freeAfterPrune = 1 - spaceUsed * (1 - share);
+    const minFreeSpace = Math.round(freeAfterPrune * Number(stats.blocks) * Number(stats.bsize));
+    await pruneCache(name, ["--min-free-space", String(minFreeSpace)], options);
+  }
+}
+
+async function pruneBeforeSave(options) {
+  const environment = options.environment || process.env;
+  const name = environment.STATE_buildkit_builder;
+  const statePath = resolveTarget(requiredInput("path", environment), environment);
+  const builderOptions = {
+    ...options,
+    environment: { ...environment, BUILDX_CONFIG: environment.STATE_buildkit_buildx_config },
+  };
+  // Every build uploads its own copy of the build context, and no later job can reuse it.
+  await pruneCache(name, ["--filter", "type=source.local"], builderOptions);
+  await pruneNearlyFullDisk(name, statePath, builderOptions);
+}
+
 async function startBuilder(options = {}) {
   const environment = options.environment || process.env;
   const name = builderName(environment);
@@ -215,6 +277,8 @@ async function startBuilder(options = {}) {
     fs.rmSync(buildxConfig, { recursive: true, force: true });
     throw error;
   }
+  // A cache that cannot be pruned still works, so a failed or slow prune only warns.
+  await pruneNearlyFullDisk(name, statePath, builderOptions).catch((error) => warning(error.message, options.write));
   setOutput("name", name, environment);
   summary(
     [
@@ -246,7 +310,10 @@ async function stopBuilder(options = {}) {
   if (environment.STATE_buildkit_container_created === "true" && !ownsContainer) failures.push("daemon ownership");
   if (environment.STATE_buildkit_builder_created === "true" && !ownsBuilder) failures.push("builder ownership");
   if (ownsContainer)
-    await run("docker", ["stop", "--time", "20", container], builderOptions).catch(() => failures.push("daemon"));
+    await run("docker", ["stop", "--time", "20", container], {
+      ...builderOptions,
+      commandTimeoutMs: STOP_TIMEOUT_MS,
+    }).catch(() => failures.push("daemon"));
   if (ownsBuilder)
     await run("docker", ["buildx", "rm", name], builderOptions).catch(() => failures.push("builder metadata"));
   if (ownsContainer) await run("docker", ["rm", container], builderOptions).catch(() => failures.push("daemon"));
@@ -264,6 +331,9 @@ async function runBuildkitMount(options = {}) {
 
 async function runBuildkitFinalize(options = {}) {
   const environment = options.environment || process.env;
+  if (environment.STATE_buildkit_ready === "true" && environment.STATE_commit_intent === "true") {
+    await pruneBeforeSave(options).catch((error) => warning(error.message, options.write));
+  }
   try {
     await stopBuilder(options);
   } catch (error) {

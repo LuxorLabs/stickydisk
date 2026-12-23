@@ -78,6 +78,13 @@ BuildKit and `/nix` publishers that requested a size use an empty local director
 Check the summary for the write location and available space. Reduce the request, free space or ask support to raise the workspace limit.
 If the runner cannot fit a writable disk or a private copy exceeds the workspace's sticky disk budget, the action falls back locally or fails with `fail-on-error: true`.
 
+## Keep BuildKit builds from filling the disk
+
+`LuxorLabs/stickydisk/buildkit@v1` prunes the least recently used build cache when a disk is nearly full, before the build and again before a publishing job saves.
+It starts above 70% of inodes (the limit on the number of files) or 80% of space, and prunes down to about 50% and 70%.
+This can remove cache that `gc-keep-duration` or `gc-keep-bytes` would keep. A failed prune only adds a warning to the job.
+If builds still run out of space, request a larger `size`.
+
 ## Releases
 
 Use `LuxorLabs/stickydisk@v1` in workflows to follow version 1 releases.
