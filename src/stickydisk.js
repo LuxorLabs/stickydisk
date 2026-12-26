@@ -77,6 +77,24 @@ function formatBytes(bytes) {
   return `${Math.floor(bytes / 2 ** 20)} MiB`;
 }
 
+// A disk of many small files runs out of inodes while space is still free.
+const FILES_NEARLY_USED_UP = 0.9;
+const STICKY_DISK_WRITES = new Set(["publisher", "writable_copy"]);
+
+function addFiles(lines, stats, saved) {
+  const limit = Number(stats.files);
+  const used = limit - Number(stats.ffree);
+  if (!Number.isSafeInteger(limit) || limit <= 0 || !(used >= 0)) return;
+  const share = used / limit;
+  lines.push(`- Files: ${used} of ${limit} (${Math.floor(share * 100)}%)`);
+  if (share >= FILES_NEARLY_USED_UP) {
+    const advice = saved ? " Remove files before the job's work: a failed job's changes are not saved." : "";
+    lines.push(
+      `- The disk is close to its limit on the number of files. Once it is reached, writes fail with "no space left on device" even with space free.${advice}`,
+    );
+  }
+}
+
 function addCapacity(lines, label, bytes) {
   if (Number.isSafeInteger(bytes) && bytes > 0) lines.push(`- ${label}: ${formatBytes(bytes)}`);
 }
@@ -99,6 +117,8 @@ function writeSummary(lines, fields, request, statfs) {
     if (Number.isSafeInteger(available) && available >= 0) {
       lines.push(`- Space available for writes: ${formatBytes(available)}`);
     }
+    // Other modes write to the runner's own disk, whose file count says nothing about the sticky disk.
+    if (STICKY_DISK_WRITES.has(fields.writeMode)) addFiles(lines, stats, fields.writeMode === "publisher");
   } catch {
     // A failed filesystem probe must leave the confirmed mount usable.
   }

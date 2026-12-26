@@ -34,7 +34,7 @@ The action writes `mounted`, `mount-state`, `source`, and `generation` outputs.
 When a mount request fails with `fail-on-error: true`, only `mount-state` is available to subsequent steps that run after failure.
 When `mount-state` is `unmounted`, the job can use the requested path for a local cache.
 When it is `unknown`, use a separate directory because a mount may still complete at the requested path.
-Its job summary shows where writes go, requested and provisioned capacity when known, available space, mount mode, generation, fallback reason, previous candidate outcome, and publication state.
+Its job summary shows where writes go, requested and provisioned capacity when known, available space, how many files the disk holds of the number it can (when writes go to the sticky disk), mount mode, generation, fallback reason, previous candidate outcome, and publication state.
 When storage cannot take a new version, the job still mounts the cache and the action warns that its changes will not be published, naming the reason.
 
 ## Size a disk for each key
@@ -76,6 +76,10 @@ Retained generations and concurrent publishers also use that budget.
 When a reservation is refused, a regular mount can still restore a generation through an overlay or use an empty local directory.
 BuildKit and `/nix` publishers that requested a size use an empty local directory on refusal. These jobs cannot publish.
 Check the summary for the write location and available space. Reduce the request, free space or ask support to raise the workspace limit.
+
+A disk can also run out of files (inodes) while space is still free, which fails writes with the same "no space left on device".
+The summary shows the files in use and says so from 90%.
+Remove files before the job's work rather than after it, since a failed job's changes are not saved; a larger disk has room for more files.
 If the runner cannot fit a writable disk or a private copy exceeds the workspace's sticky disk budget, the action falls back locally or fails with `fail-on-error: true`.
 
 ## Keep BuildKit builds from filling the disk

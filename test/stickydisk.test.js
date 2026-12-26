@@ -853,6 +853,40 @@ test("the summary identifies the actual write location independently of the requ
   }
 });
 
+test("the summary reports the files in use and says when the disk is close to its limit", async () => {
+  const nearLimit = "- The disk is close to its limit on the number of files.";
+  const removeFirst = "a failed job's changes are not saved";
+  const full = { files: 1000, ffree: 100 };
+  for (const [name, mode, stats, files, warned, advised] of [
+    ["well under the limit", "publisher", { files: 1000, ffree: 600 }, "- Files: 400 of 1000 (40%)", false, false],
+    ["just under 90%", "publisher", { files: 1000n, ffree: 101n }, "- Files: 899 of 1000 (89%)", false, false],
+    ["at 90%", "publisher", full, "- Files: 900 of 1000 (90%)", true, true],
+    ["none left", "publisher", { files: 4587520, ffree: 0 }, "- Files: 4587520 of 4587520 (100%)", true, true],
+    ["a filesystem that does not count files", "publisher", { files: 0, ffree: 0 }, "", false, false],
+    ["a statfs without file counts", "publisher", {}, "", false, false],
+    // Its changes are never saved, so removing files first is not the advice.
+    ["a private writable copy", "writable_copy", full, "- Files: 900 of 1000 (90%)", true, false],
+    // statfs on an overlay reports the runner's own disk.
+    ["an overlay", "overlay", full, "", false, false],
+  ]) {
+    const env = environment();
+    await runMount({
+      environment: env,
+      mount: async () => ({ mounted: true, source: "hit", allocation_id: "a1", write_mode: mode }),
+      statfs: () => ({ bavail: 256, bsize: 4096, ...stats }),
+    });
+    const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, "utf8").split("\n");
+    assert.deepEqual(
+      summary.filter((line) => line.startsWith("- Files:")),
+      files ? [files] : [],
+      name,
+    );
+    const note = summary.filter((line) => line.startsWith(nearLimit));
+    assert.equal(note.length, warned ? 1 : 0, name);
+    assert.equal(note.join().includes(removeFirst), advised, name);
+  }
+});
+
 test("the workspace default still reports the provisioned disk and zero available space", async () => {
   const env = environment({ INPUT_KEY: "rust-`target`" });
   await runMount({
